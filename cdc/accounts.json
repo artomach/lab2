@@ -1,0 +1,18 @@
+{
+  "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+  "tasks.max": "1",
+  "database.hostname": "source-db",
+  "database.port": "5432",
+  "database.user": "cdc_reader",
+  "database.password": "cdc-reader-local",
+  "database.dbname": "operations",
+  "topic.prefix": "operations",
+  "table.include.list": "public.accounts",
+  "plugin.name": "pgoutput",
+  "publication.name": "accounts_publication",
+  "publication.autocreate.mode": "disabled",
+  "slot.name": "accounts_cdc",
+  "snapshot.mode": "initial",
+  "topic.creation.default.partitions": "1",
+  "topic.creation.default.replication.factor": "1"
+}

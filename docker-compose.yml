@@ -1,0 +1,166 @@
+name: cdc-lab
+
+services:
+  catalog-db:
+    image: postgres:17@sha256:67f41722b7a8cbdb868a44a4995c846eddfdc2973bccb291ce937dce88ad5675
+    environment:
+      POSTGRES_DB: lakekeeper
+      POSTGRES_USER: lakekeeper
+      POSTGRES_PASSWORD: lakekeeper-local
+    volumes:
+      - catalog-db:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, lakekeeper, -d, lakekeeper]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  catalog-migrate:
+    image: quay.io/lakekeeper/catalog:v0.13.1@sha256:4749ee267a4524502f9786e3f7eb8d34c8fe2a7b316d232bab80ca47563d7c68
+    command: [migrate]
+    environment: &catalog-env
+      LAKEKEEPER__PG_DATABASE_URL_READ: postgresql://lakekeeper:lakekeeper-local@catalog-db:5432/lakekeeper
+      LAKEKEEPER__PG_DATABASE_URL_WRITE: postgresql://lakekeeper:lakekeeper-local@catalog-db:5432/lakekeeper
+      LAKEKEEPER__PG_ENCRYPTION_KEY: local-cdc-lab-key
+      LAKEKEEPER__ENABLE_DEFAULT_PROJECT: "true"
+    depends_on:
+      catalog-db:
+        condition: service_healthy
+
+  minio:
+    image: quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e
+    command: [server, /data]
+    environment: &minio-env
+      MINIO_ROOT_USER: cdc-lab-minio
+      MINIO_ROOT_PASSWORD: cdc-lab-minio-local
+    volumes:
+      - minio:/data
+    healthcheck:
+      test: [CMD, curl, -fsS, http://localhost:9000/minio/health/ready]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  minio-init:
+    image: quay.io/minio/minio:RELEASE.2025-09-07T16-13-09Z@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e
+    entrypoint: [/bin/sh, -ec]
+    command:
+      - |
+        mc alias set lab http://minio:9000 "$$MINIO_ROOT_USER" "$$MINIO_ROOT_PASSWORD"
+        mc mb --ignore-existing lab/cdc-lab
+    environment: *minio-env
+    depends_on:
+      minio:
+        condition: service_healthy
+
+  lakekeeper:
+    image: quay.io/lakekeeper/catalog:v0.13.1@sha256:4749ee267a4524502f9786e3f7eb8d34c8fe2a7b316d232bab80ca47563d7c68
+    command: [serve]
+    environment: *catalog-env
+    ports:
+      - "127.0.0.1:18181:8181"
+    depends_on:
+      catalog-migrate:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: [CMD, /home/nonroot/lakekeeper, healthcheck, -a]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  trino:
+    image: trinodb/trino:476@sha256:00125e40d063bc4816d165482f6044872b18b56026fb959d3b28ce1f96ffbbee
+    environment: *minio-env
+    ports:
+      - "127.0.0.1:18080:8080"
+    volumes:
+      - ./trino/catalog:/etc/trino/catalog:ro
+      - ./trino/jvm.config:/etc/trino/jvm.config:ro
+      - ./sql:/sql:ro
+    depends_on:
+      lakekeeper:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, /usr/lib/trino/bin/health-check]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  spark:
+    build: ./spark
+    profiles: [tools]
+    environment:
+      AWS_ACCESS_KEY_ID: cdc-lab-minio
+      AWS_SECRET_ACCESS_KEY: cdc-lab-minio-local
+    volumes:
+      - ./sql:/sql:ro
+      - spark-checkpoints:/checkpoints
+    depends_on:
+      lakekeeper:
+        condition: service_healthy
+    command: ["/opt/spark/bin/spark-sql", "-f", "/sql/spark-smoke.sql"]
+
+  source-db:
+    image: postgres:17@sha256:67f41722b7a8cbdb868a44a4995c846eddfdc2973bccb291ce937dce88ad5675
+    command: [postgres, -c, wal_level=logical]
+    environment:
+      POSTGRES_DB: operations
+      POSTGRES_USER: lab
+      POSTGRES_PASSWORD: operations-local
+    volumes:
+      - source-db:/var/lib/postgresql/data
+      - ./sql/source-init.sql:/docker-entrypoint-initdb.d/10-accounts.sql:ro
+      - ./sql/change-owner.sql:/demo/change-owner.sql:ro
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, lab, -d, operations]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  kafka:
+    image: apache/kafka:4.1.1
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx512m"
+    volumes:
+      - kafka:/var/lib/kafka/data
+    healthcheck:
+      test: [CMD, /opt/kafka/bin/kafka-topics.sh, --bootstrap-server, kafka:9092, --list]
+      interval: 10s
+      timeout: 8s
+      retries: 10
+
+  debezium:
+    build: ./cdc
+    environment:
+      KAFKA_HEAP_OPTS: "-Xms256m -Xmx768m"
+    ports:
+      - "127.0.0.1:18083:8083"
+    depends_on:
+      kafka:
+        condition: service_healthy
+      source-db:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1:8083/connectors]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+volumes:
+  catalog-db:
+  minio:
+  source-db:
+  kafka:
+  spark-checkpoints:
